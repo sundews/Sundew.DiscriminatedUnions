@@ -1,0 +1,10 @@
+# The versions of Sundew.DiscriminatedUnions: https://github.com/sundews/versioneer
+# The server's address comes from the secret VERSIONEER_SERVER. Only stable builds use the server.
+package: nuget/Sundew.DiscriminatedUnions
+scheme: three-part
+# The build passes the stage spt selected (--stage-file). A stage here belongs to it by name: spt's ci, dev and prod.
+# Builds of other branches and of pull requests are the built-in stage none.
+stages:
+  prod: { match: "refs/(heads/release/.+|tags/release)" }
+  ci:   { match: "refs/heads/(?:master|main).*", prerelease: "u{DateTime}-{Stage}" }
+  dev:  { match: "refs/heads/(?:develop.*|feature/(?<Postfix>.+)|bugfix/(?<Postfix>.+))", prerelease: "u{DateTime}-{Stage}-{Postfix}" }

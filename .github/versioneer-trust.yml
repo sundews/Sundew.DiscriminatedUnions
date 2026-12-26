@@ -1,0 +1,13 @@
+# Which builds may release Sundew.DiscriminatedUnions. An admin applies this file to the Versioneer server; the build doesn't read it:
+#   vnr trust apply -f .github/versioneer-trust.yml --server <url> --key-id admin --private-key admin.pem
+account: sundews
+package: nuget/Sundew.DiscriminatedUnions
+policies:
+  - name: github-discriminated-unions # unique in the account
+    issuer: github
+    match:
+      repository: sundews/Sundew.DiscriminatedUnions
+      workflow: .github/workflows/dotnet.yml
+      # main: a commit message with "=> release" releases from main
+      ref: ["refs/heads/main", "refs/heads/release/*", "refs/tags/release"]
+    allow: [stable]

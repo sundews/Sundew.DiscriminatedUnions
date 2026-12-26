@@ -19,7 +19,7 @@
     <PackageVersion Include="PolySharp" Version="1.17.1" />
     <PackageVersion Include="StyleCop.Analyzers" Version="1.3.180" />
     <PackageVersion Include="Sundew.Generator.Code" Version="3.1.27" />
-    <PackageVersion Include="Sundew.Packaging.Publish" Version="10.0.18" />
+    <PackageVersion Include="Sundew.Packaging.Publish" Version="10.0.20" />
     <PackageVersion Include="Sundew.DiscriminatedUnions" Version="7.0.0" />
     <PackageVersion Include="Sundew.Testing.CodeAnalysis" Version="0.3.9" />
     <PackageVersion Include="System.Security.Cryptography.Pkcs" Version="11.0.0" />

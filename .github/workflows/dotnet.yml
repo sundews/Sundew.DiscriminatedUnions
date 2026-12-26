@@ -22,7 +22,6 @@ jobs:
       solutionDir: ./Source
       solutionFileName: Sundew.DiscriminatedUnions.slnx
       solutionPath: ./Source/Sundew.DiscriminatedUnions.slnx
-      versioningProjectPath: ./Source/Sundew.DiscriminatedUnions.Package/Sundew.DiscriminatedUnions.Package.csproj
       repository: 'https://sundew-dev:${{ secrets.SUNDEW_DEV_TOKEN }}@github.com/sundews/Sundew.DiscriminatedUnions.git'
       source: 'https://api.nuget.org/v3/index.json'
       dev-source: 'https://www.myget.org/F/sundew-dev/api/v2/package'
@@ -30,10 +29,13 @@ jobs:
       dev-symbols-source: 'https://www.myget.org/F/sundew-dev/api/v3/index.json'
       packages-to-push: 'logs/packages.push'
       source-packages-to-push: './Source/logs/packages.push'
+      VERSIONEER_SERVER: ${{ secrets.VERSIONEER_SERVER }}
     steps:
     - name: Checkout
       uses: actions/checkout@v7
       with:
+        ref: ${{ github.sha }} # by commit: the tag release is gone when a run it started is re-run
+        fetch-depth: 0 # vnr and sva find the last release on the history
         submodules: 'true'
     - name: Setup .NET
       uses: actions/setup-dotnet@v6
@@ -43,73 +45,92 @@ jobs:
             10.x.x
     - name: Build setup
       id: build-setup
-      run: >
+      run: |
         dotnet tool update Sundew.Packaging.Tool -g --version 10.10.*
-
         dotnet tool update CommandlineBatcher -g --version 10.6.*
-
-        git rev-parse --short=10 HEAD | cb -c ">> $GITHUB_OUTPUT|git-hash={0}{NL}" --batches-stdin
-
+        dotnet tool update Sundew.ChangeAnalysis.Versioning.Tool -g --version 0.1.*
+        dotnet tool update Versioneer.Tool -g --version 0.1.*
+        echo "git-hash=$(git rev-parse --short=10 HEAD)" >> $GITHUB_OUTPUT
         cb match -p "(?<Input>^(?!(refs/pull.*|refs/heads/$)).+) => git-branch-name={Input}" -i "refs/heads/${{ github.base_ref }}" "${{ github.ref }}" -of $GITHUB_OUTPUT
-
         git log -1 --pretty=%B > git_commit_message.txt
-    - name: Stage Build
-      id: stage-build
+    - name: Stage
+      id: stage
       run: >
-        spt stage-build --project-file "${{ env.versioningProjectPath }}"
+        spt stage --stage-file stage.json
         --production  "refs/(heads/release/.+|tags/release)                                  => ${{ env.source }}|${{ env.source }}||Configuration=Release"
-        --integration "refs/heads/(?:master|main).*                                          => &u{DateTime}-{Stage} ${{ env.source }}|${{ env.source }}||Configuration=Debug|DevFeedSource= -s ${{ env.dev-source-latest-version }}"
+        --integration "refs/heads/(?:master|main).*                                          => ${{ env.source }}|${{ env.source }}||Configuration=Debug|DevFeedSource= -s ${{ env.dev-source-latest-version }}"
         --development "refs/heads/(?:develop.*|feature/(?<Postfix>.+)|bugfix/(?<Postfix>.+)) => ${{ secrets.SPP_DEVELOPMENT_API_KEY }}@${{ env.dev-source }} {${{ env.dev-source-latest-version }}}|${{ secrets.SPP_DEVELOPMENT_API_KEY }}@${{ env.dev-symbols-source }}||Configuration=Debug|DevFeedSource= -s ${{ env.dev-source-latest-version }}"
         --no-stage "Configuration=Release"
         --stage "${{ github.ref }}"
         --build-promotion-input "< git_commit_message.txt"
         --build-promotion-regex "=>\s*release"
-        --prerelease-format "u{DateTime}-{Stage}-{Postfix}"
-        --metadata ${{ steps.build-setup.outputs.git-hash }}
-        --force-version '"${{ secrets.SPP_FORCE_VERSION_IF_SET }}"'
-        --output-formats "Selected stage: {Stage}, {FullVersion}, {Configuration}" ">|stage={Stage}{NL}" ">|version={Version}{NL}" ">|buildConfiguration={Configuration}{NL}"
-        ">|nuGetPackagesPath={WorkingDirectory}/NuGet{NL}" ">|dev-package-source-if-set={DevFeedSource}{NL}" ">|feedSource={FeedSource}{NL}"
-        ">|pushSource={PushSource}{NL}" ">|apiKey={ApiKey}{NL}" ">|fullVersion={FullVersion}{NL}" ">|symbolsPushSource={SymbolsPushSource}{NL}"
-        ">|symbolsApiKey={SymbolsApiKey}{NL}" ">|buildPromotion={BuildPromotion}"
+        --output-formats ">|stage={Stage}{NL}" ">|buildConfiguration={Configuration}{NL}" ">|dev-package-source-if-set={DevFeedSource}{NL}"
+        ">|pushSource={PushSource}{NL}" ">|apiKey={ApiKey}{NL}" ">|symbolsPushSource={SymbolsPushSource}{NL}" ">|symbolsApiKey={SymbolsApiKey}{NL}"
         --output-file $GITHUB_OUTPUT
 
-        cb match -p "^(?!^(refs/heads/main|refs/tags/release)$).*$ => test-filter-if-set= --filter Category!~MainBranchBuilds" -i "${{ steps.build-setup.outputs.git-branch-name }}" -of $GITHUB_OUTPUT
+        cb match -p "^(?!^(refs/heads/main|refs/tags/release)$).*$ => test-filter-if-set= --treenode-filter '/*/*/*/*[Category!=MainBranchBuilds]'" -i "${{ steps.build-setup.outputs.git-branch-name }}" -of $GITHUB_OUTPUT
     - name: 'Remove release tag'
-      if: ${{ steps.stage-build.outputs.stage == 'production' && steps.stage-build.outputs.buildPromotion != 'promoted' }}
-      run: git push --delete ${{ env.repository }} ${{ github.ref }}
+      if: ${{ github.ref == 'refs/tags/release' }}
+      # A re-run finds the tag gone, or pushed again for another commit.
+      run: |
+        if git ls-remote ${{ env.repository }} "$GITHUB_REF" "$GITHUB_REF^{}" | grep -q "^$GITHUB_SHA"; then
+          git push --delete ${{ env.repository }} "$GITHUB_REF"
+        fi
     - name: Restore
-      run: dotnet restore ${{ env.solutionPath }} --verbosity normal -s ${{ env.source }}${{ steps.stage-build.outputs.dev-package-source-if-set }}
+      run: dotnet restore ${{ env.solutionPath }} --verbosity normal -s ${{ env.source }}${{ steps.stage.outputs.dev-package-source-if-set }}
+    - name: Prepare
+      id: prepare
+      # A stable build takes the package's lease here and waits in line; other builds need no server.
+      # exec: GitHub signals only the shell when a run is cancelled, and vnr then gives up its place in line at once.
+      run: >
+        exec vnr prepare --stage-file stage.json --force-version '"${{ secrets.SPP_FORCE_VERSION_IF_SET }}"'
+        -o ">|lease={Lease}{NL}" ">|baseVersion={BaseVersion}{NL}" ">|baseSince={BaseSince}{NL}"
+        --output-file $GITHUB_OUTPUT
+    - name: Version analysis
+      if: ${{ steps.prepare.outputs.baseSince != '' }}
+      # sva doesn't see changes of the API in the assemblies that the package takes from other projects: raise Version in Directory.Build.props for those.
+      run: >
+        sva --projects ${{ env.solutionPath }} --base sources --result prediction.json
+        --since ${{ steps.prepare.outputs.baseSince }} --base-version ${{ steps.prepare.outputs.baseVersion }}
+    - name: Version
+      id: version
+      # Also after a failure, to release the lease.
+      if: ${{ always() }}
+      run: >
+        vnr conclude --stage-file stage.json --lease "${{ steps.prepare.outputs.lease }}" --job-status "${{ job.status }}"
+        --analysis prediction.json --metadata "${{ steps.build-setup.outputs.git-hash }}"
+        --force-version '"${{ secrets.SPP_FORCE_VERSION_IF_SET }}"'
+        -o ">|version={Version}{NL}" ">|fullVersion={FullVersion}{NL}" ">|markerId={MarkerId}{NL}"
+        --output-file $GITHUB_OUTPUT
     - name: Build
       id: build
       run: >
-        dotnet build ${{ env.solutionPath }} --verbosity normal --configuration ${{ steps.stage-build.outputs.buildConfiguration }} --no-restore
+        dotnet build ${{ env.solutionPath }} --verbosity normal --configuration ${{ steps.stage.outputs.buildConfiguration }} --no-restore
         -p:"ContinuousIntegrationBuild=true"
-        -p:"SppForceVersion=${{ steps.stage-build.outputs.fullVersion }}"
+        -p:"SppForceVersion=${{ steps.version.outputs.fullVersion }}"
         '-p:"SppAppendPublishFileLogFormats={PackageId}={DQ}{PackagePath}{DQ}={Version}{NL} > ${{ env.packages-to-push }}"'
         -p:GeneratePackageOnBuild=true
-        -p:"PackageOutputPath=${{ steps.stage-build.outputs.nuGetPackagesPath }}"
+        -p:"PackageOutputPath=${{ github.workspace }}/NuGet"
     - name: Test
       working-directory: ${{ env.solutionDir }}
-      run: dotnet test --solution ${{ env.solutionFileName }} --verbosity normal --configuration ${{ steps.stage-build.outputs.buildConfiguration }} --no-build${{ steps.stage-build.outputs.test-filter-if-set }}
+      run: dotnet test --solution ${{ env.solutionFileName }} --verbosity normal --configuration ${{ steps.stage.outputs.buildConfiguration }} --no-build${{ steps.stage.outputs.test-filter-if-set }}
     - name: 'NuGet login'
-      if: ${{ steps.stage-build.outputs.stage == 'production' || steps.stage-build.outputs.stage == 'integration' }}
+      if: ${{ steps.stage.outputs.stage == 'production' || steps.stage.outputs.stage == 'integration' }}
       uses: NuGet/login@v1
       id: nuget-login
       with:
         user: ${{ secrets.NUGET_USER }}
     - name: 'Publish package(s)'
-      if: ${{ steps.stage-build.outputs.stage != 'none' }}
-      run: cb -c "spt|push -s ${{ steps.stage-build.outputs.pushSource }} -k ${{ steps.nuget-login.outputs.NUGET_API_KEY || steps.stage-build.outputs.apiKey }} -ss ${{ steps.stage-build.outputs.symbolsPushSource }} -sk ${{ steps.nuget-login.outputs.NUGET_API_KEY || steps.stage-build.outputs.symbolsApiKey }} {1} -r 4" -bs NewLine -bvs '=' -bf ${{ env.source-packages-to-push }}
-    - name: 'Tag stable version'
-      if: ${{ steps.stage-build.outputs.stage == 'production' }}
-      run: |
-        git config user.email "${{ secrets.BUILD_EMAIL }}"
-        git config user.name "${{ secrets.BUILD_USERNAME }}"
-        git tag -a v.${{ steps.stage-build.outputs.version }} -m "v.${{ steps.stage-build.outputs.version }}"
-        git push ${{ env.repository }} v.${{ steps.stage-build.outputs.version }}
-    - name: 'Await stable package publish'
-      if: ${{ steps.stage-build.outputs.stage == 'production' }}
-      run: cb -c "spt|await -s ${{ steps.stage-build.outputs.feedSource }} {0}.{2}" -bs NewLine -bvs '=' -bf ${{ env.source-packages-to-push }}
+      id: publish
+      if: ${{ steps.stage.outputs.stage != 'none' }}
+      run: cb -c "spt|push -s ${{ steps.stage.outputs.pushSource }} -k ${{ steps.nuget-login.outputs.NUGET_API_KEY || steps.stage.outputs.apiKey }} -ss ${{ steps.stage.outputs.symbolsPushSource }} -sk ${{ steps.nuget-login.outputs.NUGET_API_KEY || steps.stage.outputs.symbolsApiKey }} --retries 4 --skip-duplicate {1}" -bs NewLine -bvs '=' -bf ${{ env.source-packages-to-push }}
+    - name: Complete
+      # Turns the marker of a stable version into its release tag, or drops it when nothing was published. After a
+      # failed publish the marker stays: re-run the failed job, and it publishes the same version.
+      if: ${{ always() }}
+      run: >
+        vnr complete --version "${{ steps.version.outputs.version }}" --marker "${{ steps.version.outputs.markerId }}"
+        --publish-outcome "${{ steps.publish.outcome }}"
     - name: 'Summary'
       run: |
-        echo '### Pushed version: ${{ steps.stage-build.outputs.fullVersion }}' >> $GITHUB_STEP_SUMMARY
+        echo '### Pushed version: ${{ steps.version.outputs.fullVersion }}' >> $GITHUB_STEP_SUMMARY
